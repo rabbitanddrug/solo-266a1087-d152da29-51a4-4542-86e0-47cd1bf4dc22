@@ -315,3 +315,145 @@ def test_months_do_not_interfere_under_concurrent_use(client):
         body = client.get(f"/periods/{period}/champions").json()
         assert body["missing_libraries"] == []
         assert {entry["journal_no"] for entry in body["champions"]} == {"J1"}
+
+
+
+def full_verdict(client, period="2026-05"):
+    """The exact verdict recomputed from the stored reports, bypassing reuse."""
+    from app.db import read_snapshot
+    from app.ranking import champions as full_champions, load_library_inputs
+
+    with read_snapshot() as connection:
+        journals, inputs = load_library_inputs(connection, period)
+    return {
+        entry["journal_no"]: entry["total_downloads"]
+        for entry in full_champions(journals, inputs)
+    }
+
+
+def test_consecutive_corrections_reuse_and_stay_exact(client, monkeypatch):
+    """Back-to-back corrections each build on the state they replace."""
+    setup_period(client, journals=["J1", "J2", "J3"], libraries=["L1", "L2"])
+    assert report(client, "L1", [["J1", 4]], 6).status_code == 200
+    assert report(client, "L2", [["J2", 4], ["J3", 3]], 8).status_code == 200
+    assert winners(client) == {"J1": 5, "J2": 6, "J3": 5}
+
+    import app.main as main
+
+    calls = []
+    original = main.champions_after_change
+
+    def counting(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(main, "champions_after_change", counting)
+
+    # L1 lists J2 too, with the same participant total: its completions only
+    # shrink, so no journal that was not first can climb to the top.
+    assert report(client, "L1", [["J1", 4], ["J2", 1]], 6).status_code == 200
+    assert winners(client) == {"J1": 5, "J2": 5} == full_verdict(client)
+    assert len(calls) == 1
+
+    # A second correction immediately after must use the verdict just stored.
+    assert report(client, "L2", [["J2", 4], ["J3", 2]], 8).status_code == 200
+    assert winners(client) == {"J1": 6} == full_verdict(client)
+    assert len(calls) == 2
+
+
+def test_correction_that_removes_a_champion_reuses_the_rest(client, monkeypatch):
+    """A stored table that no longer fits is re-solved; the others are kept."""
+    setup_period(client, journals=["J1", "J2", "J3"], libraries=["L1", "L2"])
+    report(client, "L1", [["J1", 4]], 6)
+    report(client, "L2", [["J2", 4], ["J3", 3]], 8)
+    assert winners(client) == {"J1": 5, "J2": 6, "J3": 5}
+
+    import app.main as main
+
+    calls = []
+    original = main.champions_after_change
+
+    def counting(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(main, "champions_after_change", counting)
+
+    # L1 now lists J2 as well; the completion set shrinks and J3 can no
+    # longer reach first.  J1 and J2 keep tables that remain valid.
+    assert report(client, "L1", [["J1", 4], ["J2", 1]], 6).status_code == 200
+    assert winners(client) == {"J1": 5, "J2": 5} == full_verdict(client)
+    assert len(calls) == 1
+
+
+def test_correction_reopens_a_journal_that_could_not_win(client, monkeypatch):
+    """A correction that grows the completion set forces every journal to be tested."""
+    setup_period(client, journals=["J1", "J2", "J3"], libraries=["L1", "L2"])
+    # L1 fixes J1 and may give J2/J3 up to 2; L2 fixes J2, J3 and may give J1 up
+    # to 1, but the remaining total leaves J1 exactly 1.
+    report(client, "L1", [["J1", 4]], 6)
+    report(client, "L2", [["J2", 4], ["J3", 3]], 8)
+    assert winners(client) == {"J1": 5, "J2": 6, "J3": 5}
+
+    import app.main as main
+
+    calls = []
+    original = main.champions_after_change
+
+    def counting(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(main, "champions_after_change", counting)
+
+    # L1 drops J1 from its leaderboard, raising its tail to 4: a strictly
+    # larger completion set, so the journals that lost before must be retried.
+    assert report(client, "L1", [["J2", 4]], 10).status_code == 200
+    assert winners(client) == full_verdict(client)
+    assert len(calls) == 1
+
+
+def test_correction_with_off_scope_entry_still_exact(client):
+    """Reuse is skipped for a leaderboard naming non-participants."""
+    setup_period(client, journals=["J1", "J2", "J3"], libraries=["L1", "L2"])
+    report(client, "L1", [["OUT", 8], ["J1", 5]], 15)
+    assert report(client, "L2", [["J2", 4]], 6).status_code == 200
+    first = winners(client)
+    assert first == full_verdict(client)
+
+    response = report(client, "L1", [["OUT", 9], ["J1", 5]], 15)
+    assert response.status_code == 200, response.text
+    assert winners(client) == first == full_verdict(client)
+
+    for entry in champions(client)["champions"]:
+        city = completion_totals(entry["support"])
+        assert city[entry["journal_no"]] == entry["total_downloads"]
+        assert max(city.values()) == entry["total_downloads"]
+    # The outside entry is kept in the library's own report.
+    stored = client.get("/periods/2026-05/libraries/L1/report").json()
+    assert stored["top"][0] == {"journal_no": "OUT", "downloads": 9}
+
+
+def test_concurrent_corrections_on_one_month_stay_exact(client):
+    import concurrent.futures
+
+    setup_period(client, journals=["J1", "J2", "J3"], libraries=["L1", "L2"])
+    report(client, "L1", [["J1", 4]], 6)
+    report(client, "L2", [["J2", 4], ["J3", 3]], 8)
+
+    corrections = [
+        [["J1", 4], ["J2", 1]],
+        [["J1", 4], ["J3", 2]],
+        [["J1", 4], ["J2", 2], ["J3", 0]],
+    ]
+
+    def submit(top):
+        return report(client, "L1", top, 6).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(submit, corrections)) == [200, 200, 200]
+
+    stored = client.get("/periods/2026-05/libraries/L1/report").json()
+    assert stored["revision"] == 4  # the original plus three corrections
+    # Whichever correction landed last, the verdict matches a full recompute.
+    assert winners(client) == full_verdict(client)

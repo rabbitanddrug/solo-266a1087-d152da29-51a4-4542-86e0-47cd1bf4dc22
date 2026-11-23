@@ -1,10 +1,13 @@
 """Exactly how far each journal can go once every library has filled in.
 
-Inside one library the leaderboard counts are fixed.  The downloads left over
-(``total_downloads`` minus the leaderboard sum) are spread over the journals
-the library did not list, each between zero and the tail count, and every such
-split is allowed.  Hence one unlisted journal can take at most
-``min(tail, remainder)``, the others still fit because their minimum is zero.
+Inside one library the leaderboard counts of the participating journals are
+fixed.  The downloads left over (``total_downloads`` minus the leaderboard sum)
+are spread over the participating journals the library did not list, each
+between zero and the tail count, and every such split is allowed.  Hence one
+unlisted journal can take at most ``min(tail, remainder)``, the others still
+fit because their minimum is zero.  Leaderboard entries for journals outside
+the month's scope belong to the library's own ranking; they are kept in its
+report but take no part in the city-wide fill.
 
 So a journal's best city-wide total is the sum of its fixed counts plus that
 maximum in every library that did not list it.  A journal can be number one
@@ -42,8 +45,26 @@ class LibraryInput:
 
     @property
     def remainder(self) -> int:
-        """Downloads to spread over the journals this library did not list."""
+        """Downloads left after the whole leaderboard, when all entries are in scope."""
         return self.total_downloads - sum(count for _, count in self.top)
+
+
+def participant_total(library: LibraryInput, journals: list[str]) -> int:
+    """The library's downloads for the journals under review.
+
+    ``total_downloads`` already covers only the participating journals: an
+    entry for an outside journal is kept in the library's own leaderboard but
+    neither adds to nor reduces this total.
+    """
+    return library.total_downloads
+
+
+def participant_remainder(library: LibraryInput, journals: list[str]) -> int:
+    """Downloads to spread over the participating journals the library omitted."""
+    scope = set(journals)
+    return participant_total(library, journals) - sum(
+        count for journal, count in library.top if journal in scope
+    )
 
 
 class FlowError(RuntimeError):
@@ -106,11 +127,15 @@ class _Dinic:
 def best_totals(
     libraries: Iterable[LibraryInput], journals: list[str]
 ) -> dict[str, int]:
-    """The largest total each journal can reach, per journal independently."""
+    """The largest total each journal can reach, per journal independently.
+
+    A journal outside the month's scope never reaches it; a leaderboard entry
+    naming one is simply not fixed into any participant's total.
+    """
     best = {journal: 0 for journal in journals}
     for library in libraries:
         listed = library.listed
-        room = min(library.tail, library.remainder)
+        room = min(library.tail, participant_remainder(library, journals))
         for journal in journals:
             best[journal] += listed.get(journal, room)
     return best
@@ -134,8 +159,9 @@ def completion_at(
     """
     fixed = {journal: 0 for journal in journals}
     for library in libraries:
-        for journal, count in library.top:
-            fixed[journal] += count
+        listed = library.listed
+        for journal in journals:
+            fixed[journal] += listed.get(journal, 0)
 
     headroom = {journal: bar - fixed[journal] for journal in journals}
     if any(value < 0 for value in headroom.values()):
@@ -143,12 +169,13 @@ def completion_at(
 
     grants: list[int] = []
     for library in libraries:
+        remainder = participant_remainder(library, journals)
         if winner in library.listed:
-            grants.append(library.remainder)
+            grants.append(remainder)
         else:
-            maximum = min(library.tail, library.remainder)
+            maximum = min(library.tail, remainder)
             fixed[winner] += maximum
-            grants.append(library.remainder - maximum)
+            grants.append(remainder - maximum)
     if fixed[winner] != bar:
         return None
 
@@ -176,8 +203,11 @@ def completion_at(
     support: list[dict[str, object]] = []
     for index, library in enumerate(libraries):
         counts = {journal: 0 for journal in journals}
-        counts.update(library.listed)
-        counts[winner] = library.listed.get(winner, min(library.tail, library.remainder))
+        counts.update(
+            {journal: count for journal, count in library.top if journal in counts}
+        )
+        remainder = participant_remainder(library, journals)
+        counts[winner] = library.listed.get(winner, min(library.tail, remainder))
         node = 1 + index
         for edge in network.graph[node]:
             target = edge[0]
@@ -185,7 +215,7 @@ def completion_at(
                 used = network.graph[target][edge[2]][1]
                 if used:
                     counts[journals[target - journal_base]] = used
-        if sum(counts.values()) != library.total_downloads:
+        if sum(counts.values()) != participant_total(library, journals):
             raise FlowError(
                 f"completion for library {library.library_no} misses its total"
             )
@@ -214,6 +244,198 @@ def champions(
     found: list[dict[str, object]] = []
     for journal in journals:
         support = completion_at(journal, best[journal], libraries, journals)
+        if support is None:
+            continue
+        found.append(
+            {
+                "journal_no": journal,
+                "total_downloads": best[journal],
+                "support": support,
+            }
+        )
+    return found
+
+
+def _ranges(
+    library: LibraryInput, journals: list[str]
+) -> dict[str, tuple[int, int]]:
+    """The values one library may put on each participating journal.
+
+    A listed journal is fixed; an unlisted one ranges from zero to the tail.
+    """
+    listed = library.listed
+    return {
+        journal: (listed[journal], listed[journal])
+        if journal in listed
+        else (0, library.tail)
+        for journal in journals
+    }
+
+
+def completions_within(
+    new: LibraryInput, old: LibraryInput, journals: list[str]
+) -> bool:
+    """Whether every completion the new report allows was also allowed before.
+
+    Only the changed library matters: the other libraries keep their reports,
+    so the month's completion set shrinks exactly when this one's does.  A
+    library's completions are a box cut by one sum constraint (the participant
+    total), so the values a single journal can take form an interval.  The new
+    set sits inside the old one exactly when the totals agree and every new
+    interval lies within the old range for that journal.
+    """
+    new_target = participant_total(new, journals)
+    if new_target != participant_total(old, journals):
+        return False
+
+    new_ranges = _ranges(new, journals)
+    old_ranges = _ranges(old, journals)
+    low_sum = sum(low for low, _ in new_ranges.values())
+    high_sum = sum(high for _, high in new_ranges.values())
+    if not low_sum <= new_target <= high_sum:
+        return False
+
+    for journal in journals:
+        new_low, new_high = new_ranges[journal]
+        old_low, old_high = old_ranges[journal]
+        # Values this journal can take while the others still absorb the rest.
+        low = max(new_low, new_target - (high_sum - new_high))
+        high = min(new_high, new_target - (low_sum - new_low))
+        if low > high or low < old_low or high > old_high:
+            return False
+    return True
+
+
+def _support_fits(
+    support: list[dict[str, object]],
+    libraries: list[LibraryInput],
+    journals: list[str],
+) -> bool:
+    """Whether a stored support table is a legal completion of these reports."""
+    scope = set(journals)
+    rows: dict[str, dict[str, object]] = {}
+    for row in support:
+        name = row.get("library_no")
+        if name in rows:
+            return False
+        rows[name] = row
+    if set(rows) != {library.library_no for library in libraries}:
+        return False
+
+    for library in libraries:
+        row = rows[library.library_no]
+        counts: dict[str, object] = {}
+        for entry in row.get("downloads", []):
+            journal = entry.get("journal_no")
+            if journal not in scope or journal in counts:
+                return False
+            counts[journal] = entry.get("downloads")
+        if set(counts) != scope:
+            return False
+
+        listed = library.listed
+        for journal in journals:
+            value = counts[journal]
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                return False
+            if journal in listed:
+                if value != listed[journal]:
+                    return False
+            elif value > library.tail:
+                return False
+
+        if sum(counts.values()) != participant_total(library, journals):
+            return False
+    return True
+
+
+def _support_keeps_champion(
+    support: list[dict[str, object]],
+    libraries: list[LibraryInput],
+    journals: list[str],
+    journal: str,
+    total: int,
+) -> bool:
+    """Whether the stored table still proves ``journal`` first at ``total``."""
+    if not _support_fits(support, libraries, journals):
+        return False
+    city = {name: 0 for name in journals}
+    for row in support:
+        for entry in row["downloads"]:
+            city[entry["journal_no"]] += entry["downloads"]
+    return city[journal] == total and max(city.values()) == total
+
+
+def champions_after_change(
+    journals: list[str],
+    before: list[LibraryInput],
+    after: list[LibraryInput],
+    previous: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Recompute a completed month after one library replaced its report.
+
+    The stored verdict is reused wherever it is still a proof.  A journal's
+    old support table is kept -- and its max-flow skipped -- when the table is
+    still a legal completion of the new reports and still puts that journal at
+    its own best reachable total.  For journals that were not first before, it
+    is enough that the new report allows no completion the old one did not:
+    then no such journal can have climbed to the top, so its flow is skipped
+    too.  Everything else is settled exactly as on a first calculation.
+
+    Reuse is only considered while every old and new leaderboard names just
+    the participating journals; any other correction recalculates the month.
+    The caller passes the reports and the verdict that were current when the
+    change started, so back-to-back and concurrent corrections each build on
+    the state they actually replaced.
+    """
+    if not previous:
+        return champions(journals, after)
+    if [library.library_no for library in before] != [
+        library.library_no for library in after
+    ]:
+        return champions(journals, after)
+
+    changed = [
+        index
+        for index, (old, new) in enumerate(zip(before, after))
+        if old != new
+    ]
+    if len(changed) > 1:
+        return champions(journals, after)
+
+    scope = set(journals)
+    for library in [*before, *after]:
+        if any(journal not in scope for journal, _ in library.top):
+            return champions(journals, after)
+
+    within = not changed or completions_within(
+        after[changed[0]], before[changed[0]], journals
+    )
+
+    best = best_totals(after, journals)
+    old_by_journal = {entry["journal_no"]: entry for entry in previous}
+    found: list[dict[str, object]] = []
+    for journal in journals:
+        old = old_by_journal.get(journal)
+        if old is not None:
+            total = old["total_downloads"]
+            if total == best[journal] and _support_keeps_champion(
+                old["support"], after, journals, journal, total
+            ):
+                found.append(
+                    {
+                        "journal_no": journal,
+                        "total_downloads": total,
+                        "support": old["support"],
+                    }
+                )
+                continue
+        elif within:
+            # The correction only removed completions, so a journal that was
+            # not first before cannot be first now.
+            continue
+
+        support = completion_at(journal, best[journal], after, journals)
         if support is None:
             continue
         found.append(

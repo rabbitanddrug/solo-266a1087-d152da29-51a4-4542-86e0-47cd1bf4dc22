@@ -22,7 +22,13 @@ from .periods import (
     require_library,
     require_period,
 )
-from .ranking import champions, load_library_inputs, load_results, save_results
+from .ranking import (
+    champions,
+    champions_after_change,
+    load_library_inputs,
+    load_results,
+    save_results,
+)
 from .reports import (
     ReportError,
     ReportNotFound,
@@ -113,17 +119,38 @@ def submit_report(
 
     Once the last library reports, the verdict is computed from every stored
     report in the same transaction, so the report and the result that counts
-    it become visible together.  If the report cannot be completed or saving
-    fails anywhere, the transaction rolls back and the previous report and
-    result stay in place.
+    it become visible together.  A correction to a month that already has a
+    verdict reuses the stored support tables wherever they are still valid,
+    skipping those journals' max-flow solves; the result is identical to a
+    full recomputation.  If the report cannot be completed or saving fails
+    anywhere, the transaction rolls back and the previous report and result
+    stay in place.
     """
     with transaction() as connection:
         require_period(connection, period)
         require_library(connection, period, library_no)
+        # This is the state the submission replaces: the reports and verdict
+        # that were current when this transaction began.  A concurrent
+        # correction waits for the write lock, then reads what this one
+        # committed, so each change builds on its true predecessor.
+        complete_before = not missing_libraries(connection, period)
+        previous_inputs = (
+            load_library_inputs(connection, period)[1] if complete_before else None
+        )
+        previous_results = (
+            load_results(connection, period) if complete_before else []
+        )
+
         report = save_report(connection, period, library_no, request)
         if not missing_libraries(connection, period):
             journals, inputs = load_library_inputs(connection, period)
-            save_results(connection, period, champions(journals, inputs))
+            if previous_inputs is not None and previous_results:
+                verdicts = champions_after_change(
+                    journals, previous_inputs, inputs, previous_results
+                )
+            else:
+                verdicts = champions(journals, inputs)
+            save_results(connection, period, verdicts)
         return report
 
 

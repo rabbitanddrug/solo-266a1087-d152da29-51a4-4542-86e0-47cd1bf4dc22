@@ -62,6 +62,23 @@ Other reads: `GET /periods/{period}` (parameters), `GET
   computed arithmetically; whether rivals can be held below that bar is one
   max-flow over the libraries and journals. The flow's assignment is the
   support table returned with the journal.
+- **Corrections reuse proof already on file.** When a library replaces its
+  report in a month that already has a verdict, a journal's stored support
+  table is kept -- and its max-flow skipped -- if it is still a legal
+  completion of the new reports and still puts that journal at its best
+  reachable total, which is exactly its previous winning total. A journal
+  that could not win before needs no solve either when the corrected report
+  admits no completion the old one did not (same participant total, every
+  journal's reachable range no wider). Everything else is recomputed exactly
+  as on a first calculation, so the answer never changes, only the work.
+  Reuse requires every library's leaderboard to name only participating
+  journals; a leaderboard with outside entries falls back to a full
+  recomputation. Ties still share first place.
+- **Back-to-back corrections chain correctly.** Each submission reads the
+  reports and verdict it replaces inside the same `BEGIN IMMEDIATE`
+  transaction that stores the new report and result. A concurrent correction
+  therefore sees the state its predecessor committed, so reuse is judged
+  against the report that was really current just before it took effect.
 - **Same-transaction effect.** A report, the month's parameters and the
   recomputed verdict change in one SQLite transaction. If a report cannot be
   completed or anything fails to save, everything rolls back and the previous
